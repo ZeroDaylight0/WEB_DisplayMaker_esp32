@@ -1,4 +1,5 @@
 import type { CanvasElement, DisplayPreset, Project } from './types'
+import { monoPixelOn } from './mono'
 
 export type CodeTarget = 'arduino' | 'esphome'
 
@@ -12,7 +13,8 @@ const outlineOnly = (element: CanvasElement) => element.fill === 'none' || eleme
 const shapeColor = (element: CanvasElement) => outlineOnly(element) ? element.stroke : element.fill
 const fontId = (size: number) => `font_${Math.max(5, Math.round(size))}`
 const esphomeColor = (value: string, display: DisplayPreset) => {
-  if (!display.color) return 'Color::WHITE'
+  // Monochrome panels only switch pixels on or off, so dark shapes erase what is under them.
+  if (!display.color) return monoPixelOn(value, display.kind) ? 'COLOR_ON' : 'COLOR_OFF'
   const hexValue = Number.parseInt(hex(value), 16)
   return `Color(${(hexValue >> 16) & 0xff}, ${(hexValue >> 8) & 0xff}, ${hexValue & 0xff})`
 }
@@ -63,17 +65,33 @@ function arduinoElement(element: CanvasElement, display: DisplayPreset) {
     : `  gfx->drawLine(${x}, ${y}, ${x + w}, ${y + h}, ${rgb565(element.stroke)});`
 }
 
+const elementColor = (element: CanvasElement) => element.kind === 'line' ? element.stroke : element.kind === 'text' ? element.fill : shapeColor(element)
+
+function u8g2Body(project: Project, display: DisplayPreset) {
+  // U8g2 draws with color 1 by default; switch to 0 only for elements that are dark on the device.
+  let drawColor = 1
+  return project.elements.map((element) => {
+    const code = arduinoElement(element, display)
+    if (element.kind === 'image') return code
+    const color = monoPixelOn(elementColor(element), display.kind) ? 1 : 0
+    if (color === drawColor) return code
+    drawColor = color
+    return `  u8g2.setDrawColor(${color});\n${code}`
+  }).join('\n') + (drawColor === 1 ? '' : '\n  u8g2.setDrawColor(1);')
+}
+
 function u8g2Args(constructor: string) {
   if (/_4W_HW_SPI$/.test(constructor)) return 'U8G2_R0, /* cs=*/ 5, /* dc=*/ 16, /* reset=*/ 17'
   return 'U8G2_R0, /* reset=*/ U8X8_PIN_NONE'
 }
 
 function arduinoCode(project: Project, display: DisplayPreset) {
-  const body = project.elements.map((element) => arduinoElement(element, display)).join('\n')
   if (display.library === 'u8g2' && display.u8g2Constructor) {
-    return `// PixelForge · ${commentText(display.controller)} · ${display.width}×${display.height}\n// Install the U8g2 library from the Arduino Library Manager.\n#include <U8g2lib.h>\n\n${display.u8g2Constructor} u8g2(${u8g2Args(display.u8g2Constructor)});\n\nvoid setup() {\n  u8g2.begin();\n}\n\nvoid loop() {\n  u8g2.clearBuffer();\n${body}\n  u8g2.sendBuffer();\n  delay(100);\n}`
+    const body = u8g2Body(project, display)
+    return `// PixelForge · ${commentText(display.controller)} · ${display.width}×${display.height}\n// Install the U8g2 library from the Arduino Library Manager.\n#include <U8g2lib.h>\n\n${display.u8g2Constructor} u8g2(${u8g2Args(display.u8g2Constructor)});\n\nvoid setup() {\n  u8g2.begin();\n  u8g2.setFontMode(1);\n}\n\nvoid loop() {\n  u8g2.clearBuffer();\n${body}\n  u8g2.sendBuffer();\n  delay(100);\n}`
   }
   if (display.library === 'arduino-gfx' && display.gfxDriver) {
+    const body = project.elements.map((element) => arduinoElement(element, display)).join('\n')
     const pins = display.boardPins ?? { sck: 18, mosi: 23, cs: 5, dc: 2, reset: 4 }
     const rotation = display.boardRotation ?? 0
     const offsets = display.boardOffsets ?? { x: 0, y: 0 }
@@ -137,7 +155,7 @@ function esphomeCode(project: Project, display: DisplayPreset) {
   }
   if (display.esphomePlatform === 'st7789v' && display.esphomeModel) {
     const pins = display.boardPins ?? { sck: 18, mosi: 23, cs: 5, dc: 16, reset: 4 }
-    return `# PixelForge · ${commentText(display.boardFamily ?? 'ESPHome display')}\n${font}spi:\n  clk_pin: GPIO${pins.sck}\n  mosi_pin: GPIO${pins.mosi}\n\ndisplay:\n  - platform: st7789v\n    model: ${display.esphomeModel}\n    lambda:\n${lines.split('\n').map((line) => `      ${line}`).join('\n')}`
+    return `# PixelForge · ${commentText(display.boardFamily ?? 'ESPHome display')}\n${font}spi:\n  clk_pin: GPIO${pins.sck}\n  mosi_pin: GPIO${pins.mosi}\n\ndisplay:\n  - platform: st7789v\n    model: ${display.esphomeModel}\n    cs_pin: GPIO${pins.cs}\n    dc_pin: GPIO${pins.dc}\n    reset_pin: GPIO${pins.reset}\n    ${lambda}`
   }
   if (display.esphomePlatform === 'waveshare_epaper' && display.esphomeModel) {
     return `# PixelForge · ESPHome display snippet\n${font}spi:\n  clk_pin: GPIO18\n  mosi_pin: GPIO23\n\ndisplay:\n  - platform: waveshare_epaper\n    model: ${display.esphomeModel}\n    cs_pin: GPIO5\n    dc_pin: GPIO16\n    busy_pin: GPIO4\n    reset_pin: GPIO17\n    ${lambda}`

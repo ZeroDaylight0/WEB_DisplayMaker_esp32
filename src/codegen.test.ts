@@ -128,4 +128,21 @@ describe('display code generation', () => {
     const code = generateCode('arduino', project, displays.find((item) => item.id === 'ssd1309-128x64')!)
     expect(code).toContain('u8g2(U8G2_R0, /* cs=*/ 5, /* dc=*/ 16, /* reset=*/ 17);')
   })
+
+  it('erases with dark colors on monochrome displays', () => {
+    const eraser: CanvasElement = { ...text, id: 'eraser', kind: 'rect', text: '', fill: '#000000', stroke: 'none' }
+    const after: CanvasElement = { ...text, id: 'after' }
+    const mono = { ...project, elements: [eraser, after] }
+    const u8g2 = generateCode('arduino', mono, displays.find((item) => item.id === 'ssd1306-128x64')!)
+    expect(u8g2).toContain('u8g2.setFontMode(1);')
+    expect(u8g2).toContain('  u8g2.setDrawColor(0);\n  u8g2.drawRBox(4, 8, 40, 12, 0);\n  u8g2.setDrawColor(1);\n  u8g2.setFont(')
+    const esphome = generateCode('esphome', mono, displays.find((item) => item.id === 'ssd1306-128x64')!)
+    expect(esphome).toContain('it.filled_rectangle(4, 8, 40, 12, COLOR_OFF);')
+    expect(esphome).toContain('id(font_12), COLOR_ON,')
+  })
+
+  it('does not switch the U8g2 draw color when every element is lit', () => {
+    const u8g2 = generateCode('arduino', project, displays.find((item) => item.id === 'ssd1306-128x64')!)
+    expect(u8g2).not.toContain('setDrawColor')
+  })
 })

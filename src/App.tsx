@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent } from 'react'
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, Circle, Code2, Copy, Download, Eye, FileCode2,
-  Cloud, FolderOpen, Grid2X2, Image, Layers3, LogOut, Minus, Monitor, MoreHorizontal, Plus, Search, Settings2,
+  AlignCenterHorizontal, AlignCenterVertical, AlignEndHorizontal, AlignEndVertical, AlignStartHorizontal, AlignStartVertical,
+  ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpToLine, Check, ChevronDown, Circle, Code2, Copy, Download, Eye, FileCode2,
+  Cloud, FolderOpen, Grid2X2, Image, Layers3, LogOut, Minus, Monitor, MoreHorizontal, PanelLeft, PanelRight, Plus, RefreshCw, Search, Settings2,
   Camera, Redo2, Save, Sparkles, Square, Type, Undo2, UserRound, Wifi, X, ZoomIn, ZoomOut,
 } from 'lucide-react'
 import { generateCode, type CodeTarget } from './codegen'
@@ -9,14 +10,22 @@ import { displays, initialElements } from './displays'
 import { parseDisplaySource, updateImportedSource } from './source-import'
 import { autoScale, canvasToBlob, isElementVisible, renderFramed, renderSheet, screenStates } from './render'
 import { changePassword, deleteCloudProject, getCloudProjects, getCurrentUser, getServerConfig, loadCloudProject, saveCloudProject, signIn, signOut, type AccountUser, type CloudProjectSummary } from './cloud'
+import { OLED_ON_THRESHOLD, PAPER_INK_THRESHOLD } from './mono'
 import type { CanvasElement, DisplayKind, DisplayPreset, Project } from './types'
 
 const STORAGE_KEY = 'pixelforge-project-v1'
+const STORAGE_BACKUP_KEY = 'pixelforge-project-v1-unreadable'
+const HISTORY_LIMIT = 100
+// Edits of the same field within this window (typing a name, dragging a slider) form one undo step.
+const HISTORY_MERGE_MS = 800
+const MIN_ZOOM = .25
+const MAX_ZOOM = 4
 const CUSTOM_DISPLAYS_KEY = 'pixelforge-custom-displays-v1'
 const SOURCE_IMPORT_VERSION = 8
 const displayKinds: DisplayKind[] = ['OLED', 'TFT', 'E-Paper', 'LED Matrix']
 const categories: (DisplayKind | 'All')[] = ['All', 'OLED', 'TFT', 'E-Paper', 'LED Matrix']
 const elementKinds: CanvasElement['kind'][] = ['text', 'rect', 'circle', 'line', 'image']
+const clampZoom = (value: number) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(value.toFixed(2))))
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
 
 // Only embedded raster/SVG data is allowed: remote URLs would leak requests to third parties
@@ -112,22 +121,59 @@ function makeProject(display = displays[0]): Project {
   return { name: 'Weather station', displayId: display.id, width: display.width, height: display.height, color: display.color, elements: initialElements.map((item) => ({ ...item })) }
 }
 
-function elementExceedsDisplay(element: CanvasElement, width: number, height: number) {
+// Horizontal and vertical shift from an element's x/y to the top-left corner of its box.
+// Imported text can be anchored at its centre or end, and on its baseline.
+function anchorShift(element: CanvasElement) {
+  return {
+    x: element.textAnchor === 'middle' ? element.width / 2 : element.textAnchor === 'end' ? element.width : 0,
+    y: element.textBaseline === 'central' ? element.height / 2 : element.textBaseline === 'text-after-edge' || element.textBaseline === 'alphabetic' ? element.height : 0,
+  }
+}
+
+/** The area an element covers on the screen, including repeated copies of imported lines. */
+function elementBounds(element: CanvasElement) {
+  if (element.kind === 'text') {
+    const shift = anchorShift(element)
+    const left = element.x - shift.x
+    const top = element.y - shift.y
+    return { left, top, right: left + element.width, bottom: top + element.height }
+  }
   const repeatMin = Math.min(0, ...(element.repeatOffsets ?? []))
   const repeatMax = Math.max(0, ...(element.repeatOffsets ?? []))
   const x1 = element.x + (element.repeatAxis === 'x' ? repeatMin : 0)
   const y1 = element.y + (element.repeatAxis === 'y' ? repeatMin : 0)
   const x2 = element.x + element.width + (element.repeatAxis === 'x' ? repeatMax : 0)
   const y2 = element.y + element.height + (element.repeatAxis === 'y' ? repeatMax : 0)
-  const left = element.kind === 'text'
-    ? element.x - (element.textAnchor === 'middle' ? element.width / 2 : element.textAnchor === 'end' ? element.width : 0)
-    : Math.min(x1, x2)
-  const top = element.kind === 'text'
-    ? element.y - (element.textBaseline === 'central' ? element.height / 2 : element.textBaseline === 'text-after-edge' || element.textBaseline === 'alphabetic' ? element.height : 0)
-    : Math.min(y1, y2)
-  const right = element.kind === 'text' ? left + element.width : Math.max(x1, x2)
-  const bottom = element.kind === 'text' ? top + element.height : Math.max(y1, y2)
+  return { left: Math.min(x1, x2), top: Math.min(y1, y2), right: Math.max(x1, x2), bottom: Math.max(y1, y2) }
+}
+
+function elementExceedsDisplay(element: CanvasElement, width: number, height: number) {
+  const { left, top, right, bottom } = elementBounds(element)
   return left < 0 || top < 0 || right > width || bottom > height
+}
+
+// Per-channel lookup table that turns the luminance of a pixel into the lit/unlit color of a
+// monochrome panel. It uses the same thresholds as the PNG render and the generated code.
+function monoTable(kind: DisplayKind, channel: 0 | 1 | 2) {
+  const paper = kind === 'E-Paper'
+  const on = paper ? [27, 27, 27] : [238, 246, 255]
+  const off = paper ? [238, 234, 224] : [8, 10, 14]
+  return Array.from({ length: 256 }, (_, value) => {
+    const lit = paper ? value < PAPER_INK_THRESHOLD : value > OLED_ON_THRESHOLD
+    return ((lit ? on : off)[channel] / 255).toFixed(4)
+  }).join(' ')
+}
+
+/** Number field that lets you type intermediate values (empty, "-") without corrupting the project. */
+function NumberInput({ value, onCommit, min, max, label }: { value: number; onCommit: (value: number) => void; min?: number; max?: number; label?: string }) {
+  const [draft, setDraft] = useState(String(value))
+  useEffect(() => setDraft(String(value)), [value])
+  return <input className="number-input" type="number" aria-label={label} value={draft} min={min} max={max} onChange={(event) => {
+    setDraft(event.target.value)
+    const parsed = Number(event.target.value)
+    if (event.target.value.trim() === '' || !Number.isFinite(parsed)) return
+    onCommit(Math.min(max ?? Infinity, Math.max(min ?? -Infinity, parsed)))
+  }} onBlur={() => setDraft(String(value))} />
 }
 
 function measureImportedText(elements: CanvasElement[]) {
@@ -185,9 +231,12 @@ function migrateSourceProject(value: Project): Project {
   }
 }
 
+let savedProjectWasUnreadable = false
+
 function readSavedProject(): Project {
+  let saved: string | null = null
   try {
-    const saved = localStorage.getItem(STORAGE_KEY)
+    saved = localStorage.getItem(STORAGE_KEY)
     if (!saved) return makeProject()
     const value: unknown = JSON.parse(saved)
     if (!isProject(value)) {
@@ -196,12 +245,28 @@ function readSavedProject(): Project {
     return migrateSourceProject(value)
   } catch (error) {
     console.error('Failed to load the saved project:', error)
+    // Autosave would overwrite the unreadable copy right away; keep it so nothing is lost for good.
+    if (saved) {
+      try {
+        localStorage.setItem(STORAGE_BACKUP_KEY, saved)
+        savedProjectWasUnreadable = true
+      } catch (backupError) {
+        console.error('Failed to back up the unreadable project:', backupError)
+      }
+    }
     return makeProject()
   }
 }
 
 function App() {
   const [project, setProject] = useState<Project>(readSavedProject)
+  // Always the latest project, so async callbacks (image loading, cloud requests) never apply
+  // their change on top of a stale copy and silently drop edits made in the meantime.
+  const projectRef = useRef(project)
+  projectRef.current = project
+  const historyMergeRef = useRef<{ key: string; time: number } | null>(null)
+  const [mobilePanel, setMobilePanel] = useState<'library' | 'properties' | null>(null)
+  const [isRenamingProject, setIsRenamingProject] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>('temperature')
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState<(typeof categories)[number]>('All')
@@ -248,7 +313,11 @@ function App() {
   const imageImportRef = useRef<HTMLInputElement>(null)
   const sourceImportRef = useRef<HTMLInputElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
-  const dragRef = useRef<{ id: string; mode: 'move' | 'resize'; dx: number; dy: number; snapshot: Project; moved: boolean } | null>(null)
+  const dragRef = useRef<{ id: string; mode: 'move' | 'resize'; startX: number; startY: number; snapshot: Project; moved: boolean } | null>(null)
+
+  useEffect(() => {
+    if (savedProjectWasUnreadable) setToast('The autosaved project could not be read; a backup copy was kept in browser storage')
+  }, [])
 
   useEffect(() => {
     if (__STATIC_DEMO__) return
@@ -273,7 +342,7 @@ function App() {
     const onWheel = (event: globalThis.WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return
       event.preventDefault()
-      setZoom((value) => Math.max(.25, Math.min(2.5, Number((value + (event.deltaY < 0 ? .1 : -.1)).toFixed(1)))))
+      setZoom((value) => clampZoom(value + (event.deltaY < 0 ? .1 : -.1)))
     }
     stage.addEventListener('wheel', onWheel, { passive: false })
     return () => stage.removeEventListener('wheel', onWheel)
@@ -322,11 +391,16 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [toast])
 
-  const updateProject = (next: Project | ((current: Project) => Project)) => {
-    const resolved = typeof next === 'function' ? next(project) : next
-    if (resolved === project) return
-    setHistory((items) => [...items.slice(-49), project])
+  const updateProject = (next: Project | ((current: Project) => Project), options: { mergeKey?: string } = {}) => {
+    const current = projectRef.current
+    const resolved = typeof next === 'function' ? next(current) : next
+    if (resolved === current) return
+    const now = Date.now()
+    const merge = options.mergeKey !== undefined && historyMergeRef.current?.key === options.mergeKey && now - historyMergeRef.current.time < HISTORY_MERGE_MS
+    historyMergeRef.current = options.mergeKey === undefined ? null : { key: options.mergeKey, time: now }
+    if (!merge) setHistory((items) => [...items.slice(-(HISTORY_LIMIT - 1)), current])
     setFuture([])
+    projectRef.current = resolved
     setProject(resolved)
   }
 
@@ -374,7 +448,8 @@ function App() {
     setCloudError('')
     try {
       const savedProject = await saveCloudProject(project, account.id)
-      setProject(savedProject)
+      // Only take over the cloud ids: the user may have kept editing while the request ran.
+      setProject((current) => ({ ...current, cloudProjectId: savedProject.cloudProjectId, cloudOwnerId: savedProject.cloudOwnerId }))
       setCloudProjects(await getCloudProjects())
       setToast('Web project saved to the cloud')
     } catch (error) {
@@ -410,7 +485,9 @@ function App() {
     try {
       await deleteCloudProject(item.id)
       setCloudProjects((items) => items.filter((projectItem) => projectItem.id !== item.id))
-      if (project.cloudProjectId === item.id && project.cloudOwnerId === account?.id) setProject(({ ...project, cloudProjectId: undefined, cloudOwnerId: undefined }))
+      setProject((current) => current.cloudProjectId === item.id && current.cloudOwnerId === account?.id
+        ? { ...current, cloudProjectId: undefined, cloudOwnerId: undefined }
+        : current)
     } catch (error) {
       console.error('Failed to delete the cloud project:', error)
       setCloudError(error instanceof Error ? error.message : 'Failed to delete the project')
@@ -463,13 +540,15 @@ function App() {
       ...element,
       x: Math.round(element.x * scale + offsetX),
       y: Math.round(element.y * scale + offsetY),
-      width: Math.max(1, Math.round(element.width * scale)),
-      height: Math.max(1, Math.round(element.height * scale)),
+      // Lines keep their direction (negative or zero length is valid); boxes need at least 1 px.
+      width: element.kind === 'line' ? Math.round(element.width * scale) : Math.max(1, Math.round(element.width * scale)),
+      height: element.kind === 'line' ? Math.round(element.height * scale) : Math.max(1, Math.round(element.height * scale)),
       radius: Math.round(element.radius * scale),
       fontSize: Math.max(5, Math.round(element.fontSize * scale)),
     }))
     updateProject({ ...project, displayId: item.id, width: item.width, height: item.height, color: item.color, elements })
     setSelectedId(null)
+    setMobilePanel(null)
     setToast(`${item.name} · ${item.width} × ${item.height}`)
   }
 
@@ -518,7 +597,7 @@ function App() {
       image.onload = () => {
         const ratio = Math.min(1, 64 / Math.max(image.naturalWidth, image.naturalHeight))
         const item = { ...makeElement('image', project.elements.length), name: file.name.replace(/\.[^.]+$/, ''), width: Math.max(1, Math.round(image.naturalWidth * ratio)), height: Math.max(1, Math.round(image.naturalHeight * ratio)), imageData: dataUrl }
-        updateProject({ ...project, elements: [...project.elements, item] })
+        updateProject((current) => ({ ...current, elements: [...current.elements, item] }))
         setSelectedId(item.id)
       }
       image.src = dataUrl
@@ -593,7 +672,15 @@ function App() {
   }
 
   const updateElement = (id: string, patch: Partial<CanvasElement>) => {
-    updateProject({ ...project, elements: project.elements.map((item) => item.id === id ? { ...item, ...patch } : item) })
+    updateProject((current) => ({ ...current, elements: current.elements.map((item) => item.id === id ? { ...item, ...patch } : item) }), { mergeKey: `${id}:${Object.keys(patch).sort().join(',')}` })
+  }
+
+  const alignSelected = (edge: 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom') => {
+    if (!selected) return
+    const bounds = elementBounds(selected)
+    const dx = edge === 'left' ? -bounds.left : edge === 'right' ? project.width - bounds.right : edge === 'center' ? Math.round((project.width - bounds.left - bounds.right) / 2) : 0
+    const dy = edge === 'top' ? -bounds.top : edge === 'bottom' ? project.height - bounds.bottom : edge === 'middle' ? Math.round((project.height - bounds.top - bounds.bottom) / 2) : 0
+    if (dx || dy) updateProject((current) => ({ ...current, elements: current.elements.map((item) => item.id === selected.id ? { ...item, x: item.x + dx, y: item.y + dy } : item) }))
   }
 
   const updateSourceTopic = (id: string, topic: string) => {
@@ -602,7 +689,7 @@ function App() {
     updateProject({
       ...project,
       sourceTopics: [...sourceTopics.filter((item) => item.id !== id), { id, topic }],
-    })
+    }, { mergeKey: `topic:${id}` })
   }
 
   const point = (event: PointerEvent<SVGSVGElement>) => {
@@ -619,10 +706,8 @@ function App() {
   const beginDrag = (event: PointerEvent<SVGElement>, item: CanvasElement, mode: 'move' | 'resize') => {
     event.stopPropagation()
     const cursor = point(event as PointerEvent<SVGSVGElement>)
-    const boundsX = item.x - (item.textAnchor === 'middle' ? item.width / 2 : item.textAnchor === 'end' ? item.width : 0)
-    const boundsY = item.y - (item.textBaseline === 'central' ? item.height / 2 : item.textBaseline === 'text-after-edge' || item.textBaseline === 'alphabetic' ? item.height : 0)
     // The undo step is recorded on the first real movement, so a plain click does not create one.
-    dragRef.current = { id: item.id, mode, dx: cursor.x - (mode === 'resize' ? boundsX + item.width : item.x), dy: cursor.y - (mode === 'resize' ? boundsY + item.height : item.y), snapshot: project, moved: false }
+    dragRef.current = { id: item.id, mode, startX: cursor.x, startY: cursor.y, snapshot: project, moved: false }
     setSelectedId(item.id)
     setRightTab('properties')
     svgRef.current?.setPointerCapture(event.pointerId)
@@ -637,14 +722,21 @@ function App() {
     const snap = (value: number) => Math.round(value / step) * step
     const original = drag.snapshot.elements.find((item) => item.id === drag.id)
     if (!original) return
+    // Sizes change by the distance the pointer travelled, so anchored (centred or right-aligned)
+    // text keeps its size when the resize starts instead of jumping.
+    const deltaX = cursor.x - drag.startX
+    const deltaY = cursor.y - drag.startY
+    // Lines may point in any direction, so their width/height can be zero or negative.
+    const minSize = original.kind === 'line' ? -Infinity : 4
     const raw = drag.mode === 'move'
-      ? { x: Math.round(cursor.x - drag.dx), y: Math.round(cursor.y - drag.dy) }
-      : { width: Math.max(4, Math.round(cursor.x - original.x - drag.dx)), height: Math.max(4, Math.round(cursor.y - original.y - drag.dy)) }
+      ? { x: Math.round(original.x + deltaX), y: Math.round(original.y + deltaY) }
+      : { width: Math.max(minSize, Math.round(original.width + deltaX)), height: Math.max(minSize, Math.round(original.height + deltaY)) }
     if (!drag.moved && Object.entries(raw).every(([key, value]) => original[key as keyof typeof raw] === value)) return
-    const patch = Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, key === 'width' || key === 'height' ? Math.max(4, snap(value)) : snap(value)]))
+    const patch = Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, key === 'width' || key === 'height' ? Math.max(minSize, snap(value)) : snap(value)]))
     if (!drag.moved) {
       drag.moved = true
-      setHistory((items) => [...items.slice(-49), drag.snapshot])
+      historyMergeRef.current = null
+      setHistory((items) => [...items.slice(-(HISTORY_LIMIT - 1)), drag.snapshot])
       setFuture([])
     }
     setProject((current) => ({ ...current, elements: current.elements.map((item) => item.id === drag.id ? { ...item, ...patch } : item) }))
@@ -655,6 +747,7 @@ function App() {
   const undo = () => {
     const previous = history[history.length - 1]
     if (!previous) return
+    historyMergeRef.current = null
     setHistory((items) => items.slice(0, -1))
     setFuture((items) => [...items, project])
     setProject(previous)
@@ -663,8 +756,9 @@ function App() {
   const redo = () => {
     const next = future[future.length - 1]
     if (!next) return
+    historyMergeRef.current = null
     setFuture((items) => items.slice(0, -1))
-    setHistory((items) => [...items.slice(-49), project])
+    setHistory((items) => [...items.slice(-(HISTORY_LIMIT - 1)), project])
     setProject(next)
   }
 
@@ -685,19 +779,33 @@ function App() {
     if (!clipboardElement) return
     const copy = { ...clipboardElement, id: crypto.randomUUID(), name: `${clipboardElement.name} copy`, x: clipboardElement.x + 4, y: clipboardElement.y + 4 }
     updateProject({ ...project, elements: [...project.elements, copy] })
+    // The next paste lands a little further, instead of exactly on top of this copy.
+    setClipboardElement({ ...clipboardElement, x: copy.x, y: copy.y })
     setSelectedId(copy.id)
     setRightTab('properties')
   }
 
-  const moveLayer = (direction: -1 | 1) => {
+  /** step: ±1 moves one layer; toEnd moves to the very front (1) or back (-1). */
+  const moveLayer = (direction: -1 | 1, toEnd = false) => {
     if (!selected) return
     const index = project.elements.findIndex((item) => item.id === selected.id)
     if (direction === 1 && index === project.elements.length - 1 || direction === -1 && index === 0) return
     const elements = [...project.elements]
     elements.splice(index, 1)
-    if (direction === 1) elements.push(selected)
-    else elements.unshift(selected)
+    const target = toEnd ? (direction === 1 ? elements.length : 0) : index + direction
+    elements.splice(target, 0, selected)
     updateProject({ ...project, elements })
+  }
+
+  const renameProject = (name: string) => {
+    const trimmed = name.trim().slice(0, 120)
+    if (trimmed && trimmed !== project.name) updateProject({ ...project, name: trimmed })
+    setIsRenamingProject(false)
+  }
+
+  const deleteCustomDisplay = (item: DisplayPreset) => {
+    if (!window.confirm(`Delete the custom display “${item.name}”? Projects that use it keep their size.`)) return
+    setCustomDisplays((items) => items.filter((custom) => custom.id !== item.id))
   }
 
   const download = (content: BlobPart, filename: string, type: string) => {
@@ -720,7 +828,8 @@ function App() {
       if (!isProject(imported)) {
         throw new Error('This file does not look like a PixelForge project.')
       }
-      updateProject(imported)
+      // Same upgrade path as autosaved and cloud projects, so older imported sources stay in sync.
+      updateProject(migrateSourceProject(imported))
       setSelectedId(null)
       setToast('Project imported')
     } catch (error) {
@@ -783,6 +892,7 @@ function App() {
     image.src = source
   }
 
+  const gridStep = project.width > 200 ? 10 : 4
   const displayKind = display.kind
   const displayLabel = display.boardFamily ?? display.name
   useEffect(() => {
@@ -862,20 +972,24 @@ function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const modalOpen = isCodeOpen || isSourceOpen || isCustomOpen || isAccountOpen
+      const modalOpen = isCodeOpen || isSourceOpen || isCustomOpen || isAccountOpen || isRenderOpen
       if (event.key === 'Escape') {
-        if (isAccountOpen && !authBusy && !cloudBusy) setIsAccountOpen(false)
+        if (isAccountOpen) { if (!authBusy && !cloudBusy) setIsAccountOpen(false) }
+        else if (isRenderOpen) setIsRenderOpen(false)
         else if (isCodeOpen) setIsCodeOpen(false)
         else if (isSourceOpen) setIsSourceOpen(false)
         else if (isCustomOpen) setIsCustomOpen(false)
-        else if (!modalOpen) setSelectedId(null)
+        else if (mobilePanel) setMobilePanel(null)
+        else setSelectedId(null)
         return
       }
+      // Shortcuts must not edit the canvas behind an open dialog.
       if (modalOpen) return
       const modifier = event.ctrlKey || event.metaKey
       if (modifier && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         setActiveTab('design')
+        setMobilePanel('library')
         searchRef.current?.focus()
         searchRef.current?.select()
         return
@@ -883,61 +997,59 @@ function App() {
       // Any form control keeps its native keyboard behaviour (including Backspace in number fields).
       const target = event.target
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target instanceof HTMLElement && target.isContentEditable) return
+      if (modifier && (event.key === '=' || event.key === '+')) {
+        event.preventDefault()
+        setZoom((value) => clampZoom(value + .1))
+        return
+      }
+      if (modifier && event.key === '-') {
+        event.preventDefault()
+        setZoom((value) => clampZoom(value - .1))
+        return
+      }
+      if (modifier && event.key === '0') {
+        event.preventDefault()
+        setZoom(1)
+        return
+      }
       if (event.key.startsWith('Arrow') && selectedId && !modifier) {
         event.preventDefault()
         const step = event.shiftKey ? 10 : 1
         const dx = event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0
         const dy = event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0
-        updateProject({ ...project, elements: project.elements.map((item) => item.id === selectedId ? { ...item, x: item.x + dx, y: item.y + dy } : item) })
+        updateProject((current) => ({ ...current, elements: current.elements.map((item) => item.id === selectedId ? { ...item, x: item.x + dx, y: item.y + dy } : item) }), { mergeKey: `${selectedId}:nudge` })
+        return
+      }
+      if (event.key === ']' || event.key === '[') {
+        if (!selected) return
+        event.preventDefault()
+        moveLayer(event.key === ']' ? 1 : -1, modifier)
         return
       }
       if (modifier && event.key.toLowerCase() === 'z' && !event.shiftKey) {
         event.preventDefault()
-        const previous = history[history.length - 1]
-        if (previous) {
-          setHistory((items) => items.slice(0, -1))
-          setFuture((items) => [...items, project])
-          setProject(previous)
-        }
+        undo()
       } else if (modifier && (event.key.toLowerCase() === 'y' || event.key.toLowerCase() === 'z' && event.shiftKey)) {
         event.preventDefault()
-        const next = future[future.length - 1]
-        if (next) {
-          setFuture((items) => items.slice(0, -1))
-          setHistory((items) => [...items.slice(-49), project])
-          setProject(next)
-        }
-      } else if (modifier && event.key.toLowerCase() === 'c' && selectedId) {
-        const item = project.elements.find((element) => element.id === selectedId)
-        if (item) {
-          event.preventDefault()
-          setClipboardElement({ ...item })
-          setToast('Object copied')
-        }
+        redo()
+      } else if (modifier && event.key.toLowerCase() === 'c' && selected) {
+        event.preventDefault()
+        setClipboardElement({ ...selected })
+        setToast('Object copied')
       } else if (modifier && event.key.toLowerCase() === 'v' && clipboardElement) {
         event.preventDefault()
         pasteClipboardElement()
-      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'd') {
+      } else if (modifier && event.key.toLowerCase() === 'd') {
         event.preventDefault()
-        if (selectedId) {
-          const item = project.elements.find((element) => element.id === selectedId)
-          if (item) {
-            const copy = { ...item, id: crypto.randomUUID(), name: `${item.name} copy`, x: item.x + 4, y: item.y + 4 }
-            updateProject({ ...project, elements: [...project.elements, copy] })
-            setSelectedId(copy.id)
-          }
-        }
-      } else if (event.key === 'Delete' || event.key === 'Backspace') {
-        if (selectedId) {
-          event.preventDefault()
-          updateProject({ ...project, elements: project.elements.filter((item) => item.id !== selectedId) })
-          setSelectedId(null)
-        }
+        duplicateSelected()
+      } else if ((event.key === 'Delete' || event.key === 'Backspace') && selectedId) {
+        event.preventDefault()
+        removeSelected()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [history, future, project, selectedId, clipboardElement, isCodeOpen, isSourceOpen, isCustomOpen, isAccountOpen, authBusy, cloudBusy])
+  })
 
   return (
     <div className="app-shell">
@@ -948,10 +1060,15 @@ function App() {
           <span className="brand-beta">BETA</span>
         </a>
         <div className="top-divider" />
-        <button className="project-name" onClick={() => {
-          const name = window.prompt('Project name', project.name)
-          if (name?.trim()) updateProject({ ...project, name: name.trim() })
-        }}>{project.name}<ChevronDown size={14} /></button>
+        {isRenamingProject
+          ? <input className="project-name-input" autoFocus defaultValue={project.name} maxLength={120} aria-label="Project name"
+            onFocus={(event) => event.currentTarget.select()}
+            onBlur={(event) => renameProject(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') renameProject(event.currentTarget.value)
+              else if (event.key === 'Escape') { event.stopPropagation(); setIsRenamingProject(false) }
+            }} />
+          : <button className="project-name" title="Rename project" onClick={() => setIsRenamingProject(true)}>{project.name}<ChevronDown size={14} /></button>}
         <div className="save-indicator"><span className={`save-dot ${saveState}`} />{saveState === 'error' ? 'Not saved' : saveState === 'saving' ? 'Saving…' : 'All changes saved'}</div>
         <div className="topbar-spacer" />
         <button className="icon-button quiet top-action" title="Import project" onClick={() => importRef.current?.click()}><FolderIcon /> <span>Open</span></button>
@@ -967,11 +1084,12 @@ function App() {
         <input ref={sourceImportRef} hidden type="file" accept=".ino,.cpp,.c,.h,.hpp,.yaml,.yml,.txt" onChange={(event) => void importSourceFile(event.target.files?.[0])} />
       </header>
 
-      <div className="workspace">
+      <div className={`workspace ${mobilePanel ? `show-${mobilePanel}` : ''}`}>
+        {mobilePanel && <button className="mobile-scrim" aria-label="Close panel" onClick={() => setMobilePanel(null)} />}
         <aside className="left-sidebar">
           <div className="sidebar-tabs">
             <button className={`side-tab ${activeTab === 'design' ? 'active' : ''}`} onClick={() => setActiveTab('design')}><Monitor size={16} /> Displays</button>
-            <button className={`side-tab ${activeTab === 'code' ? 'active' : ''}`} onClick={() => { setActiveTab('code'); setIsCodeOpen(true) }}><FileCode2 size={16} /> Code</button>
+            <button className={`side-tab ${activeTab === 'code' ? 'active' : ''}`} onClick={() => setIsCodeOpen(true)}><FileCode2 size={16} /> Code</button>
           </div>
           <div className="sidebar-content">
             <div className="panel-heading">
@@ -983,14 +1101,14 @@ function App() {
               {categories.map((item) => <button key={item} className={`category-chip ${category === item ? 'selected' : ''}`} onClick={() => setCategory(item)}>{item === 'All' ? 'All' : item}</button>)}
             </div>
             <div className="display-list">
-              {filteredDisplays.map((item) => <button key={item.id} className={`display-card ${display.id === item.id ? 'chosen' : ''}`} onClick={() => selectDisplay(item)}>
+              {filteredDisplays.map((item) => <div key={item.id} className="display-card-wrap"><button className={`display-card ${display.id === item.id ? 'chosen' : ''}`} onClick={() => selectDisplay(item)}>
                 <span className={`display-thumb ${item.color ? 'color-thumb' : ''} ${item.kind === 'E-Paper' ? 'epaper-thumb' : ''} ${item.kind === 'LED Matrix' ? 'matrix-thumb' : ''}`} style={{ aspectRatio: `${Math.max(1, item.width / item.height)}` }}>
                   {item.kind === 'LED Matrix' ? <span className="matrix-dots" /> : <span className="thumb-sample"><i /><i /><i /><b /></span>}
                   {item.color && item.kind !== 'LED Matrix' && <span className="thumb-colorbar" />}
                 </span>
                 <span className="display-info"><span className="display-title">{item.name}<span className="display-tag">{item.boardFamily ? 'BOARD' : item.kind}</span></span><span className="display-meta">{item.boardFamily ?? item.controller} <i /> {item.width} × {item.height}</span></span>
                 {display.id === item.id && <Check className="display-check" size={16} />}
-              </button>)}
+              </button>{item.id.startsWith('custom-') && <button className="display-delete" title={`Delete ${item.name}`} aria-label={`Delete custom display ${item.name}`} onClick={() => deleteCustomDisplay(item)}><X size={13} /></button>}</div>)}
               {filteredDisplays.length === 0 && <div className="empty-search">Nothing found.<br /><button onClick={() => setIsCustomOpen(true)}>Add a custom display</button></div>}
             </div>
             <button className="custom-display-link" onClick={() => setIsCustomOpen(true)}><Plus size={15} /> Set up a custom display</button>
@@ -1000,19 +1118,23 @@ function App() {
 
         <main className="editor">
           <div className="editor-toolbar">
-            <div className="breadcrumb"><span>My projects</span><span className="crumb-separator">/</span><b>{project.name}</b></div>
+            <div className="breadcrumb">
+              <button className="panel-toggle panel-toggle-left" title="Display library" aria-pressed={mobilePanel === 'library'} onClick={() => setMobilePanel(mobilePanel === 'library' ? null : 'library')}><PanelLeft size={16} /></button>
+              {__STATIC_DEMO__ ? <span>My projects</span> : <button className="crumb-link" title="Cloud projects" onClick={openAccount}>My projects</button>}<span className="crumb-separator">/</span><b>{project.name}</b>
+            </div>
             <div className="toolbar-actions">
               <button className="icon-button" title="Undo (Ctrl+Z)" onClick={undo} disabled={history.length === 0}><Undo2 size={16} /></button>
               <button className="icon-button" title="Redo (Ctrl+Y)" onClick={redo} disabled={future.length === 0}><Redo2 size={16} /></button>
               <span className="toolbar-divider" />
-              <button className={`icon-button ${grid ? 'pressed' : ''}`} title="Grid" onClick={() => setGrid(!grid)}><Grid2X2 size={16} /></button>
-              <button className="icon-button" title="Zoom out" onClick={() => setZoom(Math.max(.25, Number((zoom - .1).toFixed(1))))}><ZoomOut size={16} /></button>
-              <span className="zoom-value">{Math.round(zoom * 100)}%</span>
-              <button className="icon-button" title="Zoom in" onClick={() => setZoom(Math.min(2.5, Number((zoom + .1).toFixed(1))))}><ZoomIn size={16} /></button>
+              <button className={`icon-button ${grid ? 'pressed' : ''}`} title="Grid and snapping" aria-pressed={grid} onClick={() => setGrid(!grid)}><Grid2X2 size={16} /></button>
+              <button className="icon-button" title={`Zoom out (${isMac ? '⌘' : 'Ctrl'} −)`} onClick={() => setZoom(clampZoom(zoom - .1))} disabled={zoom <= MIN_ZOOM}><ZoomOut size={16} /></button>
+              <button className="zoom-value" title={`Fit to window (${isMac ? '⌘' : 'Ctrl'} 0)`} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+              <button className="icon-button" title={`Zoom in (${isMac ? '⌘' : 'Ctrl'} +)`} onClick={() => setZoom(clampZoom(zoom + .1))} disabled={zoom >= MAX_ZOOM}><ZoomIn size={16} /></button>
               <span className="toolbar-divider" />
               <button className="icon-button" title="Export SVG" onClick={exportSvg}><Image size={16} /></button>
               <button className="icon-button" title="Export PNG (1:1)" onClick={exportPng}><Download size={16} /></button>
-              <button className="render-button" title="Render screens to PNG" onClick={openRender}><Camera size={14} /> Render</button>
+              <button className="render-button" title="Render screens to PNG" onClick={openRender}><Camera size={14} /> <span>Render</span></button>
+              <button className="panel-toggle panel-toggle-right" title="Properties and layers" aria-pressed={mobilePanel === 'properties'} onClick={() => setMobilePanel(mobilePanel === 'properties' ? null : 'properties')}><PanelRight size={16} /></button>
             </div>
           </div>
 
@@ -1033,30 +1155,49 @@ function App() {
               </div>
             </div>}
             <div className="canvas-stage" ref={canvasStageRef}>
-              <div className="canvas-wrapper" style={{ width: `${zoom * 100}%` }}>
+              <div className="canvas-wrapper" style={{ width: `calc(min(100cqw, (100cqh - 40px) * ${project.width / project.height}) * ${zoom})` }}>
                 <div className={`device-frame ${display.kind === 'OLED' ? 'device-oled' : ''} ${display.kind === 'E-Paper' ? 'device-paper' : ''}`} style={{ aspectRatio: `${project.width} / ${project.height}` }}>
-                  <svg ref={svgRef} className={`screen-canvas ${!project.color ? 'mono-canvas' : ''}`} viewBox={`0 0 ${project.width} ${project.height}`} preserveAspectRatio="none" onPointerMove={moveElement} onPointerUp={endDrag} onPointerLeave={endDrag} onPointerDown={() => setSelectedId(null)}>
-                    <rect width={project.width} height={project.height} fill={display.kind === 'E-Paper' ? '#eeeae0' : '#111310'} />
-                    {grid && <defs><pattern id="grid" width={project.width > 200 ? 10 : 4} height={project.width > 200 ? 10 : 4} patternUnits="userSpaceOnUse"><path d={`M ${project.width > 200 ? 10 : 4} 0 L 0 0 0 ${project.width > 200 ? 10 : 4}`} fill="none" stroke={project.color ? '#ffffff0d' : '#ffffff12'} strokeWidth=".5" /></pattern></defs>}
+                  <svg ref={svgRef} className="screen-canvas" viewBox={`0 0 ${project.width} ${project.height}`} preserveAspectRatio="none" onPointerMove={moveElement} onPointerUp={endDrag} onPointerCancel={endDrag} onPointerDown={() => setSelectedId(null)}>
+                    <defs>
+                      {!project.color && <filter id="mono-screen" x="0" y="0" width="100%" height="100%" colorInterpolationFilters="sRGB">
+                        {/* Same on/off rule as the device render, so the editor shows what the panel can show. */}
+                        <feColorMatrix type="matrix" values=".299 .587 .114 0 0  .299 .587 .114 0 0  .299 .587 .114 0 0  0 0 0 1 0" />
+                        <feComponentTransfer>
+                          <feFuncR type="discrete" tableValues={monoTable(display.kind, 0)} />
+                          <feFuncG type="discrete" tableValues={monoTable(display.kind, 1)} />
+                          <feFuncB type="discrete" tableValues={monoTable(display.kind, 2)} />
+                        </feComponentTransfer>
+                      </filter>}
+                      {grid && <pattern id="grid" width={gridStep} height={gridStep} patternUnits="userSpaceOnUse"><path d={`M ${gridStep} 0 L 0 0 0 ${gridStep}`} fill="none" stroke={display.kind === 'E-Paper' ? '#00000014' : '#ffffff12'} strokeWidth=".25" /></pattern>}
+                    </defs>
+                    <g filter={project.color ? undefined : 'url(#mono-screen)'}>
+                      <rect width={project.width} height={project.height} fill={display.kind === 'E-Paper' ? '#eeeae0' : project.color ? '#111310' : '#000000'} />
+                      {visibleElements.map((item) => <g key={item.id} onPointerDown={(event) => beginDrag(event, item, 'move')} className={`canvas-element ${selectedId === item.id ? 'element-selected' : ''}`}>
+                        {/* Filled shapes are drawn without an outline, exactly like the device and the generated code. */}
+                        {item.kind === 'rect' && <rect x={item.x} y={item.y} width={item.width} height={item.height} rx={item.radius} fill={item.fill} stroke={item.fill === 'none' ? item.stroke : 'none'} strokeWidth={1} />}
+                        {item.kind === 'circle' && <ellipse cx={item.x + item.width / 2} cy={item.y + item.height / 2} rx={item.width / 2} ry={item.height / 2} fill={item.fill} stroke={item.fill === 'none' ? item.stroke : 'none'} strokeWidth={1} />}
+                        {item.kind === 'line' && (item.repeatOffsets ?? [0]).map((offset, index) => {
+                          const x1 = item.x + (item.repeatAxis === 'x' ? offset : 0)
+                          const y1 = item.y + (item.repeatAxis === 'y' ? offset : 0)
+                          // Display libraries draw 1 px lines; the wide transparent copy only makes the line easier to grab.
+                          return <g key={index}><line x1={x1} y1={y1} x2={x1 + item.width} y2={y1 + item.height} stroke={item.stroke} strokeWidth={1} strokeLinecap="square" /><line x1={x1} y1={y1} x2={x1 + item.width} y2={y1 + item.height} stroke="transparent" strokeWidth={5} /></g>
+                        })}
+                        {item.kind === 'image' && item.imageData && <image href={item.imageData} x={item.x} y={item.y} width={item.width} height={item.height} preserveAspectRatio="none" />}
+                        {item.kind === 'text' && <text x={item.x} y={item.textBaseline ? item.y : item.y + item.fontSize} textAnchor={item.textAnchor} dominantBaseline={item.textBaseline} fill={item.fill} fontSize={item.fontSize} fontFamily={item.fontFamily} fontWeight={item.fontWeight} style={{ whiteSpace: 'pre' }}>{item.text}</text>}
+                      </g>)}
+                    </g>
                     {grid && <rect data-editor-grid="true" width={project.width} height={project.height} fill="url(#grid)" pointerEvents="none" />}
-                    {visibleElements.map((item) => <g key={item.id} onPointerDown={(event) => beginDrag(event, item, 'move')} className={`canvas-element ${selectedId === item.id ? 'element-selected' : ''}`}>
-                      {item.kind === 'rect' && <rect x={item.x} y={item.y} width={item.width} height={item.height} rx={item.radius} fill={item.fill} stroke={item.stroke} strokeWidth={.7} />}
-                      {item.kind === 'circle' && <ellipse cx={item.x + item.width / 2} cy={item.y + item.height / 2} rx={item.width / 2} ry={item.height / 2} fill={item.fill} stroke={item.stroke} strokeWidth={.7} />}
-                      {item.kind === 'line' && (item.repeatOffsets
-                        ? item.repeatOffsets.map((offset, index) => <line key={index} x1={item.x + (item.repeatAxis === 'x' ? offset : 0)} y1={item.y + (item.repeatAxis === 'y' ? offset : 0)} x2={item.x + item.width + (item.repeatAxis === 'x' ? offset : 0)} y2={item.y + item.height + (item.repeatAxis === 'y' ? offset : 0)} stroke={item.stroke} strokeWidth={Math.max(1, item.fontSize / 5)} />)
-                        : <line x1={item.x} y1={item.y} x2={item.x + item.width} y2={item.y + item.height} stroke={item.stroke} strokeWidth={Math.max(1, item.fontSize / 5)} />)}
-                      {item.kind === 'image' && item.imageData && <image href={item.imageData} x={item.x} y={item.y} width={item.width} height={item.height} preserveAspectRatio="none" />}
-                      {item.kind === 'text' && <text x={item.x} y={item.textBaseline ? item.y : item.y + item.fontSize} textAnchor={item.textAnchor} dominantBaseline={item.textBaseline} fill={item.fill} fontSize={item.fontSize} fontFamily={item.fontFamily} fontWeight={item.fontWeight}>{item.text}</text>}
-                      {selectedId === item.id && (() => {
-                        const repeatMin = Math.min(0, ...(item.repeatOffsets ?? []))
-                        const repeatMax = Math.max(0, ...(item.repeatOffsets ?? []))
-                        const boundsX = item.x + (item.repeatAxis === 'x' ? repeatMin : 0) - (item.textAnchor === 'middle' ? item.width / 2 : item.textAnchor === 'end' ? item.width : 0)
-                        const boundsY = item.y + (item.repeatAxis === 'y' ? repeatMin : 0) - (item.textBaseline === 'central' ? item.height / 2 : item.textBaseline === 'text-after-edge' || item.textBaseline === 'alphabetic' ? item.height : 0)
-                        const boundsWidth = item.width + (item.repeatAxis === 'x' ? repeatMax - repeatMin : 0)
-                        const boundsHeight = item.height + (item.repeatAxis === 'y' ? repeatMax - repeatMin : 0)
-                        return <g data-selection="true"><rect className="selection-outline" x={boundsX - 1} y={boundsY - 1} width={Math.max(boundsWidth, 4) + 2} height={Math.max(boundsHeight, item.fontSize) + 2} fill="none" stroke="#c3f36b" strokeWidth=".8" strokeDasharray="2 1" pointerEvents="none" />{!item.repeatOffsets && <rect className="resize-handle" x={boundsX + item.width - 1.5} y={boundsY + item.height - 1.5} width="4" height="4" rx="1" onPointerDown={(event) => beginDrag(event, item, 'resize')} />}</g>
-                      })()}
-                    </g>)}
+                    {selected && visibleElements.includes(selected) && (() => {
+                      const bounds = elementBounds(selected)
+                      const shift = anchorShift(selected)
+                      const handleX = selected.x - shift.x + selected.width
+                      const handleY = selected.y - shift.y + selected.height
+                      const handle = Math.max(3, Math.min(6, Math.max(project.width, project.height) / 40))
+                      return <g data-selection="true">
+                        <rect className="selection-outline" x={bounds.left - .5} y={bounds.top - .5} width={Math.max(1, bounds.right - bounds.left) + 1} height={Math.max(1, bounds.bottom - bounds.top) + 1} fill="none" />
+                        {!selected.repeatOffsets && <rect className="resize-handle" x={handleX - handle / 2} y={handleY - handle / 2} width={handle} height={handle} rx={handle / 4} onPointerDown={(event) => beginDrag(event, selected, 'resize')} />}
+                      </g>
+                    })()}
                   </svg>
                 </div>
                 <div className="device-caption"><span className="device-dot" /> {display.name} <span className="device-dims">{project.width} × {project.height} px</span></div>
@@ -1080,7 +1221,12 @@ function App() {
             <span className="dock-separator" />
             <button className="dock-tool" onClick={() => imageImportRef.current?.click()}><Image size={16} /><span>Image</span></button>
             <div className="dock-spacer" />
-            <button className="dock-help" onClick={() => { updateProject({ ...project, elements: initialElements.map((item) => ({ ...item, id: crypto.randomUUID() })) }); setSelectedId(null); setToast('Weather example loaded') }}><Sparkles size={15} /> Design ideas</button>
+            <button className="dock-help" title="Replace the screen with the weather example (undo with Ctrl+Z)" onClick={() => {
+              if (project.sourceCode && !window.confirm('Replace the imported screen with the weather example? The imported source stays attached; you can undo this.')) return
+              updateProject({ ...project, elements: initialElements.map((item) => ({ ...item, id: crypto.randomUUID() })) })
+              setSelectedId(null)
+              setToast('Weather example loaded · undo with Ctrl+Z')
+            }}><Sparkles size={15} /> Design ideas</button>
           </div>
         </main>
 
@@ -1088,8 +1234,8 @@ function App() {
           <div className="right-tabs"><button className={`right-tab ${rightTab === 'properties' ? 'active' : ''}`} onClick={() => setRightTab('properties')}><Settings2 size={15} /> Properties</button><button className={`right-tab ${rightTab === 'layers' ? 'active' : ''}`} onClick={() => setRightTab('layers')}><Layers3 size={15} /> Layers <span className="layer-count">{project.elements.length}</span></button></div>
           <div className="properties-content">
             <div className="prop-section screen-overview">
-              <div className="section-title"><span>DISPLAY</span><button className="more-button" onClick={() => setIsCustomOpen(true)}><MoreHorizontal size={17} /></button></div>
-              <div className="selected-display"><span className={`mini-screen ${display.color ? 'mini-color' : ''}`}><i /><i /><b /></span><div><b>{display.name}</b><span>{display.controller}</span></div><button className="tiny-chevron" onClick={() => setActiveTab('design')}><ChevronDown size={14} /></button></div>
+              <div className="section-title"><span>DISPLAY</span><button className="more-button" title="Add a custom display" onClick={() => setIsCustomOpen(true)}><MoreHorizontal size={17} /></button></div>
+              <div className="selected-display"><span className={`mini-screen ${display.color ? 'mini-color' : ''}`}><i /><i /><b /></span><div><b>{display.name}</b><span>{display.controller}</span></div><button className="tiny-chevron" title="Change display" onClick={() => { setActiveTab('design'); setMobilePanel('library'); searchRef.current?.focus() }}><ChevronDown size={14} /></button></div>
               <div className="spec-row"><span>Resolution</span><b>{project.width} × {project.height}</b></div>
               <div className="spec-row"><span>Interface</span><b>{display.interface}</b></div>
               <div className="spec-row"><span>Type</span><b>{display.kind}</b></div>
@@ -1102,7 +1248,7 @@ function App() {
             </div></>}
             <div className="properties-divider" />
             <div className="prop-section">
-              <div className="section-title"><span>{rightTab === 'properties' && selected ? 'ELEMENT' : 'LAYERS'} <i>({project.elements.length})</i></span><button className="more-button" onClick={duplicateSelected}><Plus size={15} /></button></div>
+              <div className="section-title"><span>{rightTab === 'properties' && selected ? 'ELEMENT' : 'LAYERS'} <i>({project.elements.length})</i></span>{rightTab === 'properties' && selected && <button className="more-button" title="Duplicate element" onClick={duplicateSelected}><Copy size={14} /></button>}</div>
               {rightTab === 'properties' && selected ? <>
                 <label className="field-label">Name<input className="text-input" value={selected.name} onChange={(event) => updateElement(selected.id, { name: event.target.value })} /></label>
                 {selected.kind === 'text' && <label className="field-label">Content<input className="text-input" value={selected.text} onChange={(event) => updateElement(selected.id, { text: event.target.value })} /></label>}
@@ -1114,9 +1260,19 @@ function App() {
                   })}
                   <p>YAML topics are updated in the source on export. “…” in the preview marks a value that arrives while the device runs.</p>
                 </div>}
-                <div className="field-row"><label className="field-label">X<input className="number-input" type="number" value={selected.x} onChange={(event) => updateElement(selected.id, { x: Number(event.target.value) })} /></label><label className="field-label">Y<input className="number-input" type="number" value={selected.y} onChange={(event) => updateElement(selected.id, { y: Number(event.target.value) })} /></label></div>
-                <div className="field-row"><label className="field-label">Width<input className="number-input" type="number" min="1" value={selected.width} onChange={(event) => updateElement(selected.id, { width: Math.max(1, Number(event.target.value)) })} /></label><label className="field-label">Height<input className="number-input" type="number" min="1" value={selected.height} onChange={(event) => updateElement(selected.id, { height: Math.max(1, Number(event.target.value)) })} /></label></div>
-                {selected.kind === 'text' && <div className="field-row"><label className="field-label">Font size<input className="number-input" type="number" min="5" max="60" value={selected.fontSize} onChange={(event) => updateElement(selected.id, { fontSize: Math.max(5, Number(event.target.value)) })} /></label><label className="field-label">Weight<select className="select-input" value={selected.fontWeight} onChange={(event) => updateElement(selected.id, { fontWeight: event.target.value as CanvasElement['fontWeight'] })}><option value="normal">Regular</option><option value="bold">Bold</option></select></label></div>}
+                <div className="field-row"><label className="field-label">X<NumberInput value={selected.x} min={-2048} max={4096} onCommit={(x) => updateElement(selected.id, { x })} /></label><label className="field-label">Y<NumberInput value={selected.y} min={-2048} max={4096} onCommit={(y) => updateElement(selected.id, { y })} /></label></div>
+                {selected.kind === 'line'
+                  ? <div className="field-row"><label className="field-label" title="Horizontal distance to the end point; negative goes left">Length X<NumberInput value={selected.width} min={-4096} max={4096} onCommit={(width) => updateElement(selected.id, { width })} /></label><label className="field-label" title="Vertical distance to the end point; negative goes up">Length Y<NumberInput value={selected.height} min={-4096} max={4096} onCommit={(height) => updateElement(selected.id, { height })} /></label></div>
+                  : <div className="field-row"><label className="field-label">Width<NumberInput value={selected.width} min={1} max={4096} onCommit={(width) => updateElement(selected.id, { width })} /></label><label className="field-label">Height<NumberInput value={selected.height} min={1} max={4096} onCommit={(height) => updateElement(selected.id, { height })} /></label></div>}
+                <div className="align-row" role="group" aria-label="Align on screen">
+                  <button title="Align left" onClick={() => alignSelected('left')}><AlignStartVertical size={14} /></button>
+                  <button title="Center horizontally" onClick={() => alignSelected('center')}><AlignCenterVertical size={14} /></button>
+                  <button title="Align right" onClick={() => alignSelected('right')}><AlignEndVertical size={14} /></button>
+                  <button title="Align top" onClick={() => alignSelected('top')}><AlignStartHorizontal size={14} /></button>
+                  <button title="Center vertically" onClick={() => alignSelected('middle')}><AlignCenterHorizontal size={14} /></button>
+                  <button title="Align bottom" onClick={() => alignSelected('bottom')}><AlignEndHorizontal size={14} /></button>
+                </div>
+                {selected.kind === 'text' && <div className="field-row"><label className="field-label">Font size<NumberInput value={selected.fontSize} min={5} max={120} onCommit={(fontSize) => updateElement(selected.id, { fontSize })} /></label><label className="field-label">Weight<select className="select-input" value={selected.fontWeight} onChange={(event) => updateElement(selected.id, { fontWeight: event.target.value as CanvasElement['fontWeight'] })}><option value="normal">Regular</option><option value="bold">Bold</option></select></label></div>}
                 {selected.kind === 'text' && <label className="field-label">Font family<select className="select-input" value={selected.fontFamily} onChange={(event) => updateElement(selected.id, { fontFamily: event.target.value })}><option value="monospace">Monospace</option><option value="Arial, sans-serif">Sans serif</option><option value="serif">Serif</option></select></label>}
                 {selected.kind === 'rect' && <label className="field-label">Corner radius <span className="range-value">{selected.radius}px</span><input className="range-input" type="range" min="0" max={Math.min(30, Math.floor(Math.min(selected.width, selected.height) / 2))} value={selected.radius} onChange={(event) => updateElement(selected.id, { radius: Number(event.target.value) })} /></label>}
                 {(selected.kind === 'rect' || selected.kind === 'circle') && <label className="custom-check outline-toggle"><input type="checkbox" checked={selected.fill === 'none'} onChange={(event) => updateElement(selected.id, event.target.checked
@@ -1124,8 +1280,15 @@ function App() {
                   : { fill: /^#[\da-f]{6}$/i.test(selected.stroke) ? selected.stroke : '#c3f36b' })} /> Outline only</label>}
                 {(selected.kind === 'rect' || selected.kind === 'circle') && selected.fill === 'none' ? <label className="field-label">Stroke color<div className="color-picker"><input type="color" value={/^#[\da-f]{6}$/i.test(selected.stroke) ? selected.stroke : '#ffffff'} onChange={(event) => updateElement(selected.id, { stroke: event.target.value })} /><span>{selected.stroke}</span></div></label>
                 : selected.kind !== 'image' && <label className="field-label">{selected.kind === 'line' ? 'Line color' : 'Fill color'}<div className="color-picker"><input type="color" value={/^#[\da-f]{6}$/i.test(selected.kind === 'line' ? selected.stroke : selected.fill) ? selected.kind === 'line' ? selected.stroke : selected.fill : '#ffffff'} onChange={(event) => updateElement(selected.id, selected.kind === 'line' ? { stroke: event.target.value } : { fill: event.target.value })} /><span>{selected.kind === 'line' ? selected.stroke : selected.fill}</span></div></label>}
-                <div className="layer-action-row"><button title="Bring to front" onClick={() => moveLayer(1)}><ArrowUp size={14} /></button><button title="Send to back" onClick={() => moveLayer(-1)}><ArrowDown size={14} /></button><button title="Duplicate" onClick={duplicateSelected}><Copy size={14} /></button><button className="delete-action" title="Delete" onClick={removeSelected}><X size={14} /></button></div>
-              </> : <div className="layers-list">{[...project.elements].reverse().map((item) => <button key={item.id} className={`layer-item ${selectedId === item.id ? 'selected-layer' : ''}`} onClick={() => { setSelectedId(item.id); setRightTab('properties') }}><span className="layer-icon">{item.kind === 'text' ? <Type size={14} /> : item.kind === 'circle' ? <Circle size={14} /> : item.kind === 'line' ? <Minus size={14} /> : item.kind === 'image' ? <Image size={14} /> : <Square size={14} />}</span><span>{item.name}</span><span className="layer-visible" title="Select"><Eye size={13} /></span></button>)}</div>}
+                <div className="layer-action-row">
+                  <button title="Bring to front (Ctrl ])" onClick={() => moveLayer(1, true)}><ArrowUpToLine size={14} /></button>
+                  <button title="Bring forward (])" onClick={() => moveLayer(1)}><ArrowUp size={14} /></button>
+                  <button title="Send backward ([)" onClick={() => moveLayer(-1)}><ArrowDown size={14} /></button>
+                  <button title="Send to back (Ctrl [)" onClick={() => moveLayer(-1, true)}><ArrowDownToLine size={14} /></button>
+                  <button title="Duplicate (Ctrl D)" onClick={duplicateSelected}><Copy size={14} /></button>
+                  <button className="delete-action" title="Delete (Del)" onClick={removeSelected}><X size={14} /></button>
+                </div>
+              </> : <div className="layers-list">{project.elements.length === 0 && <p className="layers-empty">The screen is empty. Add text or shapes from the bar under the canvas.</p>}{[...project.elements].reverse().map((item) => <button key={item.id} className={`layer-item ${selectedId === item.id ? 'selected-layer' : ''} ${isElementVisible(item, project.sourceBranchSelection) ? '' : 'hidden-layer'}`} title={isElementVisible(item, project.sourceBranchSelection) ? undefined : 'Not shown in the current screen state'} onClick={() => { setSelectedId(item.id); setRightTab('properties') }}><span className="layer-icon">{item.kind === 'text' ? <Type size={14} /> : item.kind === 'circle' ? <Circle size={14} /> : item.kind === 'line' ? <Minus size={14} /> : item.kind === 'image' ? <Image size={14} /> : <Square size={14} />}</span><span>{item.name}</span><span className="layer-visible" title="Select"><Eye size={13} /></span></button>)}</div>}
             </div>
             <div className="quick-export">
               <div className="quick-export-title"><Sparkles size={14} /> Ready to flash?</div>
@@ -1133,7 +1296,7 @@ function App() {
               <button className="quick-export-button" onClick={() => setIsCodeOpen(true)}>Open generator <Code2 size={14} /></button>
             </div>
           </div>
-          <div className="right-footer"><span><span className="green-dot" /> Ready to export</span><button title="Settings"><Settings2 size={15} /></button></div>
+          <div className="right-footer"><span><span className={`green-dot ${offscreenElements ? 'warn-dot' : ''}`} /> {offscreenElements ? `${offscreenElements} off screen` : 'Ready to export'}</span><span className="footer-hint">{isMac ? '⌘' : 'Ctrl'} Z · {isMac ? '⌘' : 'Ctrl'} D · [ ]</span></div>
         </aside>
       </div>
 
@@ -1151,7 +1314,7 @@ function App() {
               <label className="field-label">New password<input className="text-input" type="password" autoComplete="new-password" minLength={8} maxLength={256} value={newPassword} onChange={(event) => setNewPassword(event.target.value)} required /></label>
               <div className="custom-actions"><button type="button" className="button button-secondary" onClick={() => { setIsPasswordOpen(false); setCurrentPassword(''); setNewPassword('') }} disabled={authBusy}>Cancel</button><button type="submit" className="button button-primary" disabled={authBusy}>{authBusy ? 'Please wait…' : 'Change password'}</button></div>
             </form> : <button className="account-mode-switch" onClick={() => { setIsPasswordOpen(true); setCloudError('') }}>Change password</button>}
-            <div className="cloud-project-heading"><b>Cloud projects</b><button className="icon-button" title="Refresh list" onClick={() => void refreshCloudProjects()} disabled={cloudBusy}><Redo2 size={15} /></button></div>
+            <div className="cloud-project-heading"><b>Cloud projects</b><button className="icon-button" title="Refresh list" onClick={() => void refreshCloudProjects()} disabled={cloudBusy}><RefreshCw size={14} /></button></div>
             <div className="cloud-project-list">
               {cloudProjects.map((item) => <div className="cloud-project-row" key={item.id}>
                 <button className="cloud-project-open" onClick={() => void openCloudProject(item.id)} disabled={cloudBusy}><span className="cloud-project-icon"><Monitor size={15} /></span><span><b>{item.name}</b><small>Modified {new Date(item.updatedAt).toLocaleString()}</small></span><ChevronDown size={14} /></button>
