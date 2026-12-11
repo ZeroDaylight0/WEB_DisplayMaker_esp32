@@ -181,6 +181,9 @@ The [sketch](./examples/esp32c3-ili9341-inverter-power/) for an ESP32-C3 Super M
 | Deselect / close dialog | `Esc` | `Esc` |
 | Search displays | `Ctrl+K` | `Cmd+K` |
 | Zoom canvas | `Ctrl` + mouse wheel | `Cmd` + mouse wheel |
+| Zoom in / out / fit | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
+| Bring forward / send backward | `]` / `[` | same |
+| Bring to front / send to back | `Ctrl+]` / `Ctrl+[` | `Cmd+]` / `Cmd+[` |
 
 Input fields keep their standard key behavior.
 

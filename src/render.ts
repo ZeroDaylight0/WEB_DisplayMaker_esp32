@@ -1,4 +1,5 @@
 import type { CanvasElement, DisplayKind, Project } from './types'
+import { OLED_ON_THRESHOLD, PAPER_INK_THRESHOLD } from './mono'
 
 // Screen renders: the screen is drawn pixel by pixel the way a microcontroller
 // would draw it (1-bit glyph edges, 1 px lines), scaled up without smoothing and
@@ -208,7 +209,7 @@ export async function renderScreen(project: Project, kind: DisplayKind, selectio
     const data = pixels.data
     for (let index = 0; index < data.length; index += 4) {
       const luminance = data[index] * .299 + data[index + 1] * .587 + data[index + 2] * .114
-      const on = paper ? luminance < 128 : luminance > 24
+      const on = paper ? luminance < PAPER_INK_THRESHOLD : luminance > OLED_ON_THRESHOLD
       const color = paper ? on ? INK : PAPER : on ? OLED_ON : OLED_OFF
       data[index] = color.r; data[index + 1] = color.g; data[index + 2] = color.b; data[index + 3] = 255
     }
